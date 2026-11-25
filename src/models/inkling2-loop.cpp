@@ -79,44 +79,58 @@ llama_model_inkling2_loop::graph::graph(const llm_graph_params & params) : llama
     const int end   = m.core_end;
 
     auto * cur = build_inputs();
-    std::vector<ggml_tensor *> blocks;
+
+    block_bank blocks;
+    for (int il = 0; il < n_layer; ++il) {
+        const int idx = blocks.add_dev(tensor_dev(model.layers[il].wq));
+        blocks.last_layer[idx] = il;
+    }
 
     // DSpark target features are indexed by layer visit, not by cache slot
     int visit = 0;
 
+    ggml_backend_dev_t cur_dev = tensor_dev(model.tok_embd);
     for (int il = 0; il < start; ++il) {
         res->t_layer_inp[visit++] = cur;
-        cur = build_layer(il, il, cur, blocks);
+        cur = build_layer(il, il, cur, blocks, cur_dev);
+        cur_dev = tensor_dev(model.layers[il].wq);
     }
 
     // every pass starts from the prelude output
     auto * prelude = cur;
-    const auto prelude_blocks = blocks;
+    auto prelude_blocks = blocks;
+    auto prelude_dev = cur_dev;
     for (uint32_t pass = 0; pass < m.n_passes; ++pass) {
         // the bank of the previous pass: its blocks after the first core block, and its output
         std::vector<ggml_tensor *> bank;
         ggml_tensor * bank_out = nullptr;
         if (pass > 0) {
-            bank.assign(blocks.begin() + prelude_blocks.size() + 1, blocks.end());
+            const auto core_dev = tensor_dev(model.layers[start].wq);
+            const auto & bl  = blocks.get(core_dev);
+            const auto & plb = prelude_blocks.get(core_dev);
+            bank.assign(bl.begin() + plb.size() + 1, bl.end());
             bank_out = cur;
             cur = prelude;
             blocks = prelude_blocks;
+            cur_dev = prelude_dev;
         }
         for (int ip = start; ip < end; ++ip) {
             const int il = pass == 0 ? ip : m.n_phys + (pass - 1)*(end - start) + (ip - start);
             res->t_layer_inp[visit++] = cur;
             if (pass == 0) {
-                cur = build_layer(il, ip, cur, blocks);
-                continue;
+                cur = build_layer(il, ip, cur, blocks, cur_dev);
+            } else {
+                const auto & loop = m.loop_layers[ip - start];
+                cur = build_layer(il, ip, cur, blocks, cur_dev, mix(bank, bank_out, loop.msg_query), &loop);
             }
-            const auto & loop = m.loop_layers[ip - start];
-            cur = build_layer(il, ip, cur, blocks, mix(bank, bank_out, loop.msg_query), &loop);
+            cur_dev = tensor_dev(model.layers[il].wq);
         }
     }
 
     for (int il = end; il < m.n_phys; ++il) {
         res->t_layer_inp[visit++] = cur;
-        cur = build_layer(il, il, cur, blocks);
+        cur = build_layer(il, il, cur, blocks, cur_dev);
+        cur_dev = tensor_dev(model.layers[il].wq);
     }
     GGML_ASSERT(visit == n_layer);
     build_output(cur, blocks);

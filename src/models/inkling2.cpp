@@ -171,6 +171,65 @@ ggml_tensor * llama_model_inkling2::graph::clip(ggml_tensor * cur, ggml_tensor *
     return ggml_scale(ctx0, ggml_l2_norm(ctx0, cur, threshold), threshold);
 }
 
+int llama_model_inkling2::block_bank::add_dev(ggml_backend_dev_t d) {
+    for (size_t i = 0; i < dev.size(); ++i) {
+        if (dev[i] == d) {
+            return (int) i;
+        }
+    }
+    const int idx = (int) dev.size();
+    dev.push_back(d);
+    list.emplace_back();
+    last_layer.push_back(-1);
+    return idx;
+}
+
+void llama_model_inkling2::block_bank::push(const llm_graph_context & g, ggml_tensor * t, ggml_backend_dev_t src, int ip) {
+    for (size_t i = 0; i < dev.size(); ++i) {
+        if (last_layer[i] <= ip) {
+            continue; // no later layer on this device reads the block
+        }
+        if (dev[i] == src) {
+            list[i].push_back(t);
+            continue;
+        }
+        // pin the copy to the target device so the scheduler moves t there exactly once
+        ggml_tensor * c = ggml_cpy(g.ctx0, t, ggml_dup_tensor(g.ctx0, t));
+        bool pinned = false;
+        for (int b = 0; b < ggml_backend_sched_get_n_backends(g.sched); ++b) {
+            ggml_backend_t backend = ggml_backend_sched_get_backend(g.sched, b);
+            if (ggml_backend_get_device(backend) == dev[i]) {
+                ggml_backend_sched_set_tensor_backend(g.sched, c, backend);
+                pinned = true;
+                break;
+            }
+        }
+        GGML_ASSERT(pinned);
+        list[i].push_back(c);
+    }
+}
+
+std::vector<ggml_tensor *> & llama_model_inkling2::block_bank::get(ggml_backend_dev_t d) {
+    for (size_t i = 0; i < dev.size(); ++i) {
+        if (dev[i] == d) {
+            return list[i];
+        }
+    }
+    GGML_ABORT("block_bank: unknown device");
+}
+
+ggml_backend_dev_t llama_model_inkling2::graph::tensor_dev(ggml_tensor * w) const {
+    auto * buft = ggml_backend_buffer_get_type(w->buffer);
+    for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+        ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
+        if (ggml_backend_sched_get_buffer_type(sched, backend) == buft) {
+            return ggml_backend_get_device(backend);
+        }
+    }
+    GGML_ABORT("tensor_dev: no scheduler backend matches the weight buffer type");
+    return nullptr;
+}
+
 // the normalized states of list, last first: [norm(l_n-1), ..., norm(l_0)]
 // the stacks are kept per graph, so each block is normalized and copied once and not again for every later mix
 ggml_tensor * llama_model_inkling2::graph::mix_stack(const std::vector<ggml_tensor *> & list) {
@@ -287,11 +346,12 @@ ggml_tensor * llama_model_inkling2::graph::build_inputs() {
     return cur;
 }
 
-ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks,
+ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tensor * cur, block_bank & blocks, ggml_backend_dev_t cur_dev,
         ggml_tensor * messages, const loop_layer * loop) {
     GGML_ASSERT(!messages == !loop);
 
     const auto & layer = model.layers[il];
+    const ggml_backend_dev_t dev = tensor_dev(layer.wq);
 
     const bool    is_swa       = hparams.is_swa(il);
     const int64_t n_head       = hparams.n_head(il);
@@ -313,7 +373,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     // attention inputs: SWA layers mix one, full-attention layers one each for Q, K and V
     ggml_tensor * inputs[3] = {cur, cur, cur};
     if (layer.attn_res_query) {
-        ggml_tensor * mixed = mix(blocks, cur, layer.attn_res_query);
+        ggml_tensor * mixed = mix(blocks.get(dev), cur, layer.attn_res_query);
         for (int j = 0; j < 3; ++j) {
             inputs[j] = ggml_reshape_2d(ctx0, ggml_cont(ctx0, ggml_view_3d(ctx0, mixed, 1, n_embd, n_tokens, mixed->nb[1], mixed->nb[2], (is_swa ? 0 : j)*mixed->nb[0])), n_embd, n_tokens);
         }
@@ -407,7 +467,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
 
     // the first layer of each block starts a new residual stream, the earlier one joins the mixed blocks
     if (ip % hparams.attn_res_block_size == 0) {
-        blocks.push_back(inpSA);
+        blocks.push(*this, inpSA, cur_dev, ip);
     } else {
         cur = ggml_add(ctx0, inpSA, cur);
     }
@@ -416,7 +476,7 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     cb(ffn_inp, "ffn_inp", il);
 
     // MoE
-    cur = ggml_reshape_2d(ctx0, mix(blocks, cur, layer.ffn_res_query), n_embd, n_tokens);
+    cur = ggml_reshape_2d(ctx0, mix(blocks.get(dev), cur, layer.ffn_res_query), n_embd, n_tokens);
     if (messages) {
         cur = control(cur, message(LOOP_CTRL_FFN), *loop, LOOP_CTRL_FFN);
     }
@@ -446,8 +506,8 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
     return cur;
 }
 
-void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks) {
-    cur = ggml_reshape_2d(ctx0, mix(blocks, cur, model.output_res_query), n_embd, n_tokens);
+void llama_model_inkling2::graph::build_output(ggml_tensor * cur, block_bank & blocks) {
+    cur = ggml_reshape_2d(ctx0, mix(blocks.get(tensor_dev(model.output)), cur, model.output_res_query), n_embd, n_tokens);
     cur = build_norm(cur, model.output_norm, nullptr, LLM_NORM_RMS, -1);
 
     // DSpark target features: the last one is the final norm output of every token
@@ -479,11 +539,18 @@ void llama_model_inkling2::graph::build_output(ggml_tensor * cur, const std::vec
 llama_model_inkling2::graph::graph(const llm_graph_params & params) : llm_graph_context(params) {
     ggml_tensor * cur = build_inputs();
 
-    std::vector<ggml_tensor *> blocks;
+    block_bank blocks;
+    for (int il = 0; il < n_layer; ++il) {
+        const int idx = blocks.add_dev(tensor_dev(model.layers[il].wq));
+        blocks.last_layer[idx] = il;
+    }
+
+    ggml_backend_dev_t cur_dev = tensor_dev(model.tok_embd);
     for (int il = 0; il < n_layer; ++il) {
         // DSpark target features: the partial block at the layer input
         res->t_layer_inp[il] = cur;
-        cur = build_layer(il, il, cur, blocks);
+        cur = build_layer(il, il, cur, blocks, cur_dev);
+        cur_dev = tensor_dev(model.layers[il].wq);
     }
 
     build_output(cur, blocks);

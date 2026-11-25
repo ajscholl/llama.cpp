@@ -2547,6 +2547,17 @@ struct llama_model_inkling2 : public llama_model_base {
         ggml_tensor * ctrl_forget[LOOP_CTRL_COUNT] = {};
     };
 
+    // the block boundary outputs, replicated to every device that reads them later so that mix() stays on one device
+    struct block_bank {
+        std::vector<ggml_backend_dev_t> dev;
+        std::vector<std::vector<ggml_tensor *>> list;
+        std::vector<int> last_layer; // last cache slot on each device, so a block is only replicated where a later layer reads it
+
+        int add_dev(ggml_backend_dev_t d);
+        void push(const llm_graph_context & g, ggml_tensor * t, ggml_backend_dev_t src, int ip);
+        std::vector<ggml_tensor *> & get(ggml_backend_dev_t d);
+    };
+
     struct graph : public llm_graph_context {
         graph(const llm_graph_params & params);
         ggml_tensor * mix(const std::vector<ggml_tensor *> & blocks, ggml_tensor * cur, ggml_tensor * query);
@@ -2568,10 +2579,13 @@ struct llama_model_inkling2 : public llama_model_base {
 
         // the inputs and the token embeddings
         ggml_tensor * build_inputs();
+        // the device of a weight, via its buffer type; the compute of a layer runs on its weights' device
+        ggml_backend_dev_t tensor_dev(ggml_tensor * w) const;
         // cache slot il of physical layer ip; messages [LOOP_CTRL_COUNT, n_embd, n_tokens] are mixed into its inputs
-        ggml_tensor * build_layer(int il, int ip, ggml_tensor * cur, std::vector<ggml_tensor *> & blocks,
+        // cur_dev is the device of cur, the source device of the block output pushed by this layer
+        ggml_tensor * build_layer(int il, int ip, ggml_tensor * cur, block_bank & blocks, ggml_backend_dev_t cur_dev,
                 ggml_tensor * messages = nullptr, const loop_layer * loop = nullptr);
-        void build_output(ggml_tensor * cur, const std::vector<ggml_tensor *> & blocks);
+        void build_output(ggml_tensor * cur, block_bank & blocks);
 
         llm_graph_input_mem_hybrid_iswa_rel * inp  = nullptr;
         llm_graph_input_attn_kv_iswa        * attn = nullptr;
