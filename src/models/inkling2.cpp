@@ -261,7 +261,22 @@ ggml_tensor * llama_model_inkling2::graph::mix(const std::vector<ggml_tensor *> 
     ggml_tensor * scores = ggml_mul_mat(ctx0, states, queries);
     scores = ggml_soft_max_ext(ctx0, scores, nullptr, 1.0f/sqrtf(n_embd), 0.0f);
 
-    return ggml_mul_mat(ctx0, scores, ggml_cont(ctx0, ggml_transpose(ctx0, states))); // [n_queries, n_embd, n_tokens]
+    ggml_tensor * res = ggml_mul_mat(ctx0, scores, ggml_cont(ctx0, ggml_transpose(ctx0, states))); // [n_queries, n_embd, n_tokens]
+
+    // pin the result to the query's device so the downstream projections and attention stay on one device
+    auto * buft = ggml_backend_buffer_get_type(query->buffer);
+    bool pinned = false;
+    for (int i = 0; i < ggml_backend_sched_get_n_backends(sched); ++i) {
+        ggml_backend_t backend = ggml_backend_sched_get_backend(sched, i);
+        if (ggml_backend_sched_get_buffer_type(sched, backend) == buft) {
+            ggml_backend_sched_set_tensor_backend(sched, res, backend);
+            pinned = true;
+            break;
+        }
+    }
+    GGML_ASSERT(pinned);
+
+    return res;
 }
 
 // causal short convolution with a residual; dynamic adds input-dependent taps per head
