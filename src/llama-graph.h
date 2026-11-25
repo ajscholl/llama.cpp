@@ -1549,7 +1549,8 @@ struct llm_graph_context {
             uint32_t extent,
             uint32_t extent_swa) const;
 
-    // kq_b is added to the KQ mask, after the KQ scale
+    // kq_b: non-FA bias [n_kv, n_tokens/n_stream, n_head_q, n_stream], added to the KQ mask
+    // kq_b_table/kq_b_indices: FA indexed bias, table [n_rows, n_head, n_tokens, 1] F32 + indices [n_kv, n_tokens] I32
     ggml_tensor * build_attn(
             llm_graph_input_mem_hybrid_iswa_rel * inp,
             ggml_tensor * wo,

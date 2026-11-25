@@ -380,11 +380,14 @@ ggml_tensor * llama_model_inkling2::graph::build_layer(int il, int ip, ggml_tens
         ggml_tensor * table_fa = ggml_reshape_4d(ctx0, table, table->ne[0], n_head, n_tokens, 1);
 
         // non-FA fallback: permute to [n_head, n_extent, n_tokens] then gather
-        ggml_tensor * table_perm = ggml_cont(ctx0, ggml_permute(ctx0, table, 1, 0, 2, 3));
-        ggml_tensor * kq_b = ggml_get_rows(ctx0, table_perm, rel_pos);
-        kq_b = ggml_reshape_4d(ctx0, kq_b, n_head, n_kv, n_tokens/n_stream, n_stream);
-        kq_b = ggml_cont(ctx0, ggml_permute(ctx0, kq_b, 2, 0, 1, 3));
-        cb(kq_b, "kq_b", il);
+        ggml_tensor * kq_b = nullptr;
+        if (!cparams.flash_attn) {
+            ggml_tensor * table_perm = ggml_cont(ctx0, ggml_permute(ctx0, table, 1, 0, 2, 3));
+            kq_b = ggml_get_rows(ctx0, table_perm, rel_pos);
+            kq_b = ggml_reshape_4d(ctx0, kq_b, n_head, n_kv, n_tokens/n_stream, n_stream);
+            kq_b = ggml_cont(ctx0, ggml_permute(ctx0, kq_b, 2, 0, 1, 3));
+            cb(kq_b, "kq_b", il);
+        }
 
         // one zero tensor per head count for the whole graph
         ggml_tensor *& zero = zero_sinks[n_head];
