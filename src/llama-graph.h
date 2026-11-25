@@ -1343,6 +1343,8 @@ struct llm_graph_context {
             ggml_tensor * k,       // [n_embd_head_k, n_head_k, n_tokens]
             ggml_tensor * v,       // [n_embd_head_v, n_head_v, n_tokens] (v_trans = false)
             ggml_tensor * kq_b,
+            ggml_tensor * kq_b_table,   // [n_rows, n_head, n_tokens, 1] F32, for FA indexed bias
+            ggml_tensor * kq_b_indices, // [n_kv, n_tokens] I32, for FA indexed bias
             ggml_tensor * kq_mask,
             ggml_tensor * kv_rows, // [n_kv, n_stream], k and v are shared by the streams
             ggml_tensor * sinks,   // [n_head_q]
@@ -1557,6 +1559,8 @@ struct llm_graph_context {
             ggml_tensor * k_cur, // [n_embd_head_k, n_head_k, n_tokens]
             ggml_tensor * v_cur, // [n_embd_head_v, n_head_v, n_tokens]
             ggml_tensor * kq_b,  // [n_kv, n_tokens/n_stream, n_head_q, n_stream]
+            ggml_tensor * kq_b_table,
+            ggml_tensor * kq_b_indices,
             ggml_tensor * sinks, // [n_head_q]
                   float   kq_scale,
                     int   il) const;
