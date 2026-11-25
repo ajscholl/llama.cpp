@@ -2272,6 +2272,35 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         ctx_bufs.emplace_back(ctx, std::move(buf_ptrs));
     }
 
+    // the split-based dev_layer above does not reflect --override-tensor or shared
+    // weights (loop slots), so re-derive each layer's device from its weights:
+    // the RS and KV caches must land on the same device as the layer's compute
+    for (int il = 0; il < n_layer_all; ++il) {
+        const auto & l = layers[il];
+        ggml_tensor * w = l.wq ? l.wq :
+                         l.wqkv ? l.wqkv :
+                         l.wq_a ? l.wq_a :
+                         l.wk ? l.wk :
+                         l.wv ? l.wv :
+                         l.ffn_gate ? l.ffn_gate :
+                         l.ffn_gate_inp ? l.ffn_gate_inp :
+                         l.ffn_gate_exps;
+        if (!w || !w->buffer) {
+            continue;
+        }
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(w->buffer));
+        if (!dev || dev == pimpl->dev_layer[il].dev) {
+            continue;
+        }
+        LLAMA_LOG_DEBUG("%s: layer %3d: dev = %s (was %s)\n", __func__, il,
+            ggml_backend_dev_name(dev), ggml_backend_dev_name(pimpl->dev_layer[il].dev));
+        pimpl->dev_layer[il].dev = dev;
+        auto it = pimpl->gpu_buft_list.find(dev);
+        if (it != pimpl->gpu_buft_list.end()) {
+            pimpl->dev_layer[il].buft_list = &it->second;
+        }
+    }
+
     if (llama_supports_gpu_offload()) {
         const int n_gpu = std::min(n_gpu_layers, n_layer_all);
 
